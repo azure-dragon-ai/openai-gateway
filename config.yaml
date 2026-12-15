@@ -71,34 +71,41 @@ video:
     minimax-h3-lift-edit: "minimax-h3-lift-edit"
 
 # ---------------------------------------------------------------------------
-# Audio / TTS upstream (port 10003, route POST /v1/audio/speech).
-# Payload: {"model": ..., "input": <text to speak>,
-#           "instructions": <voice description>}
+# Audio upstream (port 10003). Two routes share this upstream:
 #
-# Two upstream quirks the gateway already normalizes for you:
+#   POST /v1/audio/speech  - TTS
+#       {"model": ..., "input": <text to speak>, "instructions": <voice>}
+#   POST /v1/audio/music   - text-to-music
+#       {"model": ..., "prompt": <style/genre>, "lyrics": <optional>, ...}
+#       `prompt`/`tags` = style description; `lyrics` empty = instrumental.
+#       ACE-Step uses `duration` (exact seconds); YuE2 uses `max_duration`.
+#       Async via `background: pending`, poll /v1/audio/tasks/{id}.
 #
-# 1. `response_format` is NOT a codec here. Upstream uses it to pick the
-#    DELIVERY MODE (b64_json / url / file / path); the codec is fixed by
-#    the workflow's SaveAudio node (mp3). OpenAI clients send a codec
-#    (mp3 / opus / aac / flac / wav / pcm) - the gateway drops it so the
-#    request stops 400-ing. Pass a real delivery mode to override.
+# Two upstream quirks the gateway normalizes for BOTH routes:
 #
-# 2. `input` MUST be >= 10 characters. Upstream feeds it to the voice
-#    designer as the reference text; shorter input raises
-#    "Reference text must contain at least 10 characters".
-#    `instructions` has no length limit.
+# 1. `response_format` is NOT a codec. Upstream uses it to pick the DELIVERY
+#    MODE (b64_json / url / file / path); the codec is fixed by the workflow's
+#    SaveAudio node (mp3 for TTS/ACE-Step, flac for YuE2). OpenAI clients send
+#    a codec (mp3 / opus / aac / flac / wav / pcm) - the gateway drops it.
+#
+# 2. TTS `input` MUST be >= 10 characters (upstream uses it as the voice-design
+#    reference text). `instructions` has no limit. Music's `prompt` is checked
+#    upstream with a readable message, so the gateway forwards it as-is.
 # ---------------------------------------------------------------------------
 audio:
   base_url: "http://192.168.31.197:10003"
   api_key: ""
-  timeout: 600
-  # Batched TTS is a real use case (building a voice library), and the
-  # upstream collapses concurrent jobs into one - set false only if you
-  # serialize callers yourself.
+  timeout: 1800
+  # Batched generation (voice library / music) is a real use case and the
+  # upstream collapses concurrent jobs into one - keep serialized.
   serialize: true
   models:
+    # --- TTS (route /v1/audio/speech) ---
     qwen3-tts-voice-design: "qwen3-tts-voice-design"
-  # NOTE: `voice` is ignored by the gateway. This workflow runs the VoiceDesign
+    # --- text-to-music (route /v1/audio/music) ---
+    ace-step-1.5-turbo: "ace-step-1.5-turbo"
+    yue2-3b: "yue2-3b"
+  # NOTE: for speech, `voice` is ignored. That workflow runs the VoiceDesign
   # variant, where the engine forces `voice_preset` to "None (Zero-shot /
   # Custom)" regardless - the voice is fully described by `instructions`.
   # Passing a voice name (OpenAI's alloy/echo/... especially) would only be

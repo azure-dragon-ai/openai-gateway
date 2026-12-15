@@ -81,6 +81,29 @@ def _upstream_url(base: str, request: Request) -> str:
 _AUDIO_CODECS = {"mp3", "opus", "aac", "flac", "wav", "pcm"}
 _UPSTREAM_AUDIO_DELIVERY = {"b64_json", "url", "file", "path"}
 
+
+def _normalize_audio_delivery(body: dict) -> JSONResponse | None:
+    """Shared by speech + music: drop OpenAI codec values for response_format.
+
+    Upstream reuses `response_format` for its DELIVERY MODE, so a codec value
+    (mp3/flac/...) is never valid. Drop codecs so upstream picks its default;
+    pass valid delivery values through; reject anything else with a readable
+    message. Returns a 400 response on invalid input, otherwise None.
+    """
+    fmt = body.get("response_format")
+    if isinstance(fmt, str):
+        lowered = fmt.strip().lower()
+        if lowered in _AUDIO_CODECS:
+            log.debug("audio: dropping OpenAI codec response_format=%s", fmt)
+            body.pop("response_format")
+        elif lowered not in _UPSTREAM_AUDIO_DELIVERY:
+            return _bad_request(
+                "invalid 'response_format': upstream expects one of "
+                "b64_json, url, file, path (it selects delivery mode, "
+                "not the codec)"
+            )
+    return None
+
 # Upstream feeds `input` to the voice designer as the reference text and
 # rejects anything shorter ("Reference text must contain at least 10
 # characters"). Fail fast here with a readable message instead of letting
@@ -480,20 +503,9 @@ def create_app(cfg: GatewayConfig) -> FastAPI:
             body["model"] = up_cfg.resolve_model(body["model"])
 
         # OpenAI clients send a codec; upstream expects a delivery mode.
-        # A codec is never valid upstream, so drop it and let upstream use
-        # its default delivery. A real delivery value passes through.
-        fmt = body.get("response_format")
-        if isinstance(fmt, str):
-            lowered = fmt.strip().lower()
-            if lowered in _AUDIO_CODECS:
-                log.debug("audio: dropping OpenAI codec response_format=%s", fmt)
-                body.pop("response_format")
-            elif lowered not in _UPSTREAM_AUDIO_DELIVERY:
-                return _bad_request(
-                    "invalid 'response_format': upstream expects one of "
-                    "b64_json, url, file, path (it selects delivery mode, "
-                    "not the codec)"
-                )
+        err = _normalize_audio_delivery(body)
+        if err:
+            return err
 
         # `voice` is ignored unconditionally. Upstream pipes it straight into
         # the Qwen3-TTS engine node's `voice_preset` enum, whose values are the
@@ -521,6 +533,65 @@ def create_app(cfg: GatewayConfig) -> FastAPI:
             )
 
         url = f"{client._raw_base}/v1/audio/speech"
+
+        async def _create():
+            resp = await client.post(url, json=body)
+            if resp.status_code != 200:
+                return _upstream_error(resp)
+            ct = resp.headers.get("content-type", "")
+            if ct.startswith("application/json"):
+                data = resp.json()
+                if isinstance(data, dict) and isinstance(data.get("model"), str):
+                    data["model"] = up_cfg.to_client_name(data["model"])
+                return JSONResponse(data)
+            return Response(content=resp.content, status_code=200, media_type=ct)
+
+        if not up_cfg.serialize:
+            return await _create()
+        async with up.get_lock("audio"):
+            return await _create()
+
+    @app.post("/v1/audio/music")
+    async def audio_music(request: Request):
+        """Text-to-music: adapt the payload, then proxy upstream.
+
+        Registered before the generic /v1/audio/{subpath} mount so it wins.
+        Music shares the audio upstream and its serialize lock with speech.
+        """
+        denied = _guard(request)
+        if denied:
+            return denied
+        if "audio" not in cfg.upstreams:
+            return _bad_request("no 'audio' upstream configured in config.yaml")
+
+        try:
+            body = json.loads(await request.body())
+        except (ValueError, TypeError):
+            return _bad_request("invalid JSON body")
+        if not isinstance(body, dict):
+            return _bad_request("JSON body must be an object")
+
+        up_cfg = cfg.upstreams["audio"]
+        client = up.get_client(cfg, "audio")
+
+        if body.get("model"):
+            body["model"] = up_cfg.resolve_model(body["model"])
+
+        # Same delivery-mode quirk as speech: a codec value is never valid.
+        err = _normalize_audio_delivery(body)
+        if err:
+            return err
+
+        # Upstream needs a style description in `prompt` (or its alias `tags`).
+        # Fail fast with a readable message instead of a round-trip. Lyrics are
+        # optional (empty = instrumental), so don't require them here.
+        if not body.get("prompt") and not body.get("tags"):
+            return _bad_request(
+                "'prompt' (style/genre description) is required; "
+                "leave 'lyrics' empty for instrumental"
+            )
+
+        url = f"{client._raw_base}/v1/audio/music"
 
         async def _create():
             resp = await client.post(url, json=body)
